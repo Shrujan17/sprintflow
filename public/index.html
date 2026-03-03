@@ -440,19 +440,19 @@ function onFirebaseUser(fbUser) {
   state.currentUser = {
     uid: fbUser.uid,
     name: fbUser.displayName || fbUser.email.split('@')[0],
-    email: fbUser.email,
+    email: fbUser.email,   // ← always from Google, guaranteed real
     photo: fbUser.photoURL,
-    role: 'Member', // will be updated from Firestore
+    role: 'Member',
     isFirebase: true,
   };
-  // Upsert user in Firestore
+  // Upsert user in Firestore — always write email from Google so it's always fresh
   db.collection('users').doc(fbUser.uid).set({
-    name: state.currentUser.name,
-    email: state.currentUser.email,
-    photo: state.currentUser.photo || '',
+    name:      state.currentUser.name,
+    email:     state.currentUser.email,   // real Gmail, auto-fetched
+    photo:     state.currentUser.photo || '',
+    uid:       fbUser.uid,
     updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
   }, { merge: true }).then(() => {
-    // Check if admin (first user = admin)
     return db.collection('users').doc(fbUser.uid).get();
   }).then(doc => {
     if (doc.data()?.role) state.currentUser.role = doc.data().role;
@@ -488,6 +488,11 @@ function unsubAll() {
 // ─── Firestore real-time listeners ───────
 function subscribeFirestore() {
   if (!firebaseReady) return;
+
+  // Users listener — auto-fetches everyone's Google email in real time
+  db.collection('users').onSnapshot(snap => {
+    state.members = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+  });
 
   // Sprints listener
   unsubscribeSprints = db.collection('sprints').orderBy('startDate')
@@ -681,10 +686,14 @@ const emailedThisSession = new Set();
 
 async function sendEmailNotification(task, type) {
   if (!EJS.enabled) return;
-  // Find assignee email from members or Firestore users
-  const member = state.members.find(m => m.name === task.assignee);
+  // Find assignee email — auto-fetched from their Google login in Firestore
+  const member = state.members.find(m => m.name === task.assignee || m.uid === task.assigneeUid);
   const toEmail = member?.email || '';
-  if (!toEmail) { console.warn('No email for', task.assignee); return; }
+  if (!toEmail) {
+    console.warn(`No email found for "${task.assignee}" — they may not have logged in yet`);
+    toast(`⚠️ No email for ${task.assignee} — ask them to log in once`, 'error');
+    return;
+  }
 
   const key = `${task.id}-${type}`;
   if (emailedThisSession.has(key)) return; // already sent this session
@@ -1224,12 +1233,15 @@ function openTaskModal(defaultStatus) {
 async function createTask() {
   const title = document.getElementById('t-title').value.trim();
   if (!title) { toast('Title is required','error'); return; }
+  const assigneeName = document.getElementById('t-assignee').value||'Unassigned';
+  const assigneeMember = state.members.find(m => m.name === assigneeName);
   const task = {
     sprintId: state.currentSprintId, title,
     description: document.getElementById('t-desc').value.trim(),
     priority: document.getElementById('t-priority').value,
     status: document.getElementById('t-status').value,
-    assignee: document.getElementById('t-assignee').value||'Unassigned',
+    assignee: assigneeName,
+    assigneeUid: assigneeMember?.uid || assigneeMember?.id || '',
     due: document.getElementById('t-due').value,
   };
   if (firebaseReady) {
@@ -1524,27 +1536,33 @@ function openEmailSettings() {
       </div>
 
       <div style="border-top:1px solid var(--border);margin:20px 0;padding-top:20px">
-        <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:1px;color:var(--text3);margin-bottom:12px">
-          Team Member Emails (for notifications)
+        <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:1px;color:var(--text3);margin-bottom:4px">
+          Team Member Emails
+        </div>
+        <div style="font-size:11px;color:var(--accent3);margin-bottom:12px;">
+          ✅ Emails auto-fetched from Google login — no manual entry needed!
         </div>
         <div id="member-email-list">
           ${state.members.map(m => `
-          <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
-            <div style="min-width:120px;font-size:13px;font-weight:600">${escHtml(m.name)}</div>
-            <input style="flex:1;background:var(--surface2);border:1px solid var(--border);color:var(--text);
-              font-family:'Syne',sans-serif;font-size:13px;padding:7px 12px;border-radius:7px;outline:none"
-              placeholder="email@example.com"
-              value="${escHtml(m.email||'')}"
-              onchange="updateMemberEmail('${m.id}', this.value)"
-            />
+          <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px;padding:8px 10px;background:var(--surface2);border:1px solid var(--border);border-radius:8px;">
+            <div>${m.photo ? `<img src="${m.photo}" style="width:24px;height:24px;border-radius:50%;vertical-align:middle">` : '👤'}</div>
+            <div style="flex:1">
+              <div style="font-size:13px;font-weight:600">${escHtml(m.name)}</div>
+              <div style="font-size:11px;color:${m.email ? 'var(--accent3)' : 'var(--accent2)'}">
+                ${m.email ? '✅ ' + escHtml(m.email) : '⚠️ Not logged in yet'}
+              </div>
+            </div>
+            <span style="font-size:10px;padding:2px 8px;border-radius:100px;background:rgba(91,79,255,.15);color:var(--accent)">${m.role||'Member'}</span>
           </div>`).join('')}
         </div>
+        ${state.members.some(m => !m.email) ? `
+        <div style="font-size:11px;color:var(--accent4);margin-top:8px;padding:8px;background:rgba(255,180,79,.06);border-radius:6px;border:1px solid rgba(255,180,79,.2)">
+          ⚠️ Members shown as "Not logged in" just need to open the app and sign in with Google once — their email appears here automatically.
+        </div>` : ''}
       </div>
-
       <div style="background:rgba(68,204,136,.06);border:1px solid rgba(68,204,136,.2);border-radius:8px;padding:12px;font-size:12px;color:var(--text2);margin-bottom:4px">
         📬 Emails are sent when: task is <strong style="color:var(--text)">assigned</strong>, <strong style="color:var(--text)">due in 5 days</strong>, <strong style="color:var(--text)">due today</strong>, or <strong style="color:var(--text)">overdue</strong>.
       </div>
-
       <div class="modal-actions">
         <button class="btn btn-ghost" onclick="closeModal()">Cancel</button>
         <button class="btn btn-ghost btn-sm" onclick="testEmailNotification()" style="color:var(--accent4);border-color:rgba(255,180,79,.3)">🧪 Send Test</button>
@@ -1553,7 +1571,6 @@ function openEmailSettings() {
     </div>
   </div>`;
 }
-
 function saveEmailSettings() {
   const pub = document.getElementById('ejs-pubkey').value.trim();
   const svc = document.getElementById('ejs-svcid').value.trim();
@@ -1568,12 +1585,10 @@ function saveEmailSettings() {
   closeModal();
   toast('✅ Email settings saved! Notifications are active.','success');
 }
-
 function updateMemberEmail(memberId, email) {
   const m = state.members.find(x => x.id === memberId);
   if (m) m.email = email.trim();
 }
-
 function saveMemberEmails() {
   if (firebaseReady) {
     state.members.forEach(m => {
@@ -1583,7 +1598,6 @@ function saveMemberEmails() {
     saveLocal();
   }
 }
-
 async function testEmailNotification() {
   if (!EJS.enabled) { toast('Save EmailJS settings first','error'); return; }
   const u = state.currentUser;
@@ -1610,7 +1624,6 @@ function toast(msg,type='success') {
   document.getElementById('toast-container').appendChild(el);
   setTimeout(()=>el.remove(),3000);
 }
-
 // ═══════════════════════════════════════════
 //  KEYBOARD
 // ═══════════════════════════════════════════
@@ -1619,7 +1632,6 @@ document.addEventListener('keydown',e=>{
   if(e.key==='Escape'){closeModal();closeSidebar();}
   if(e.key==='n'&&!e.ctrlKey&&!e.metaKey&&!['INPUT','TEXTAREA','SELECT'].includes(document.activeElement.tagName))openTaskModal();
 });
-
 // ═══════════════════════════════════════════
 //  BOOT
 // ═══════════════════════════════════════════
