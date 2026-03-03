@@ -14,6 +14,9 @@
 <!-- Your Firebase credentials (edit public/firebase-config.js) -->
 <script src="firebase-config.js"></script>
 
+<!-- EmailJS for sending email notifications -->
+<script src="https://cdn.jsdelivr.net/npm/@emailjs/browser@4/dist/email.min.js"></script>
+
 <style>
 :root{
   --bg:#0a0a0f;--surface:#111118;--surface2:#1a1a24;--surface3:#22222f;
@@ -163,6 +166,9 @@ header{position:sticky;top:0;z-index:100;background:rgba(10,10,15,.9);
 .task-due{font-family:'JetBrains Mono',monospace;font-size:10px;color:var(--text3);
   display:flex;align-items:center;gap:4px;}
 .task-due.overdue{color:var(--accent2);}
+.task-due.due-soon{color:var(--accent4);}
+.task-card.due-soon-card{border-color:rgba(255,180,79,.35);}
+.task-card.overdue-card{border-color:rgba(255,79,139,.35);}
 .task-actions{display:none;position:absolute;top:8px;right:8px;gap:4px;}
 .task-card:hover .task-actions{display:flex;}
 .task-action-btn{background:var(--surface3);border:1px solid var(--border);color:var(--text2);
@@ -300,10 +306,11 @@ header{position:sticky;top:0;z-index:100;background:rgba(10,10,15,.9);
   <select class="sprint-selector" id="sprint-select" onchange="switchSprint()"></select>
   <div class="sprint-badge" id="sprint-status-badge">● ACTIVE</div>
   <div class="header-actions">
-    <button class="btn btn-ghost" onclick="openSprintModal()">＋ Sprint</button>
+    <button class="btn btn-ghost" onclick="openSprintModalWithCarryOver()">＋ Sprint</button>
     <button class="btn btn-primary" onclick="openTaskModal()">＋ Task</button>
     <button class="btn btn-ghost" onclick="openChartSidebar()">📊</button>
     <button class="btn btn-ghost" onclick="openMembersSidebar()">👥</button>
+    <button class="btn btn-ghost" onclick="openEmailSettings()" title="Email Notification Settings">📧</button>
     <div class="user-menu" id="user-avatar" onclick="openProfileSidebar()">
       <span id="user-initials" style="font-size:13px;font-weight:700;"></span>
       <div class="user-badge"></div>
@@ -637,8 +644,380 @@ function initials(name) { return (name||'?').split(' ').map(w=>w[0]).join('').to
 function avatarColor(name) { return COLORS[(name||'A').charCodeAt(0)%COLORS.length]; }
 function daysLeft(end) { return Math.ceil((new Date(end)-new Date())/86400000); }
 function isOverdue(due) { return due && new Date(due)<new Date(); }
+function isDueSoon(due) {
+  if (!due) return false;
+  const d = daysLeft(due);
+  return d >= 0 && d <= 5;
+}
+function dueDaysLeft(due) { return due ? daysLeft(due) : null; }
+
+// ── BROWSER NOTIFICATIONS ──
+function requestNotificationPermission() {
+  if ('Notification' in window && Notification.permission === 'default') {
+    Notification.requestPermission();
+  }
+}
+function sendBrowserNotification(title, body) {
+  if ('Notification' in window && Notification.permission === 'granted') {
+    new Notification(title, { body, icon: '📋' });
+  }
+}
+
+// ── EMAILJS CONFIG ──
+// Stored in localStorage so each user sets their own
+const EJS = {
+  get publicKey()   { return localStorage.getItem('ejs_public_key')||''; },
+  get serviceId()   { return localStorage.getItem('ejs_service_id')||''; },
+  get templateId()  { return localStorage.getItem('ejs_template_id')||''; },
+  get enabled()     { return !!(this.publicKey && this.serviceId && this.templateId); },
+};
+
+function initEmailJS() {
+  if (EJS.enabled) emailjs.init({ publicKey: EJS.publicKey });
+}
+
+// Track which task+type combos already emailed this session to avoid spam
+const emailedThisSession = new Set();
+
+async function sendEmailNotification(task, type) {
+  if (!EJS.enabled) return;
+  // Find assignee email from members or Firestore users
+  const member = state.members.find(m => m.name === task.assignee);
+  const toEmail = member?.email || '';
+  if (!toEmail) { console.warn('No email for', task.assignee); return; }
+
+  const key = `${task.id}-${type}`;
+  if (emailedThisSession.has(key)) return; // already sent this session
+  emailedThisSession.add(key);
+
+  const sprint = currentSprint();
+  const daysOverdue = task.due ? Math.abs(daysLeft(task.due)) : 0;
+  const daysTillDue = task.due ? daysLeft(task.due) : 0;
+
+  const subjects = {
+    overdue:  `🔴 OVERDUE: "${task.title}" — SprintFlow`,
+    due_today:`⚠️ DUE TODAY: "${task.title}" — SprintFlow`,
+    due_soon: `🟠 Due Soon (${daysTillDue}d): "${task.title}" — SprintFlow`,
+    assigned: `📋 New Task Assigned: "${task.title}" — SprintFlow`,
+  };
+
+  const bodies = {
+    overdue: `
+Hi ${task.assignee},
+
+Your task is OVERDUE by ${daysOverdue} day(s) and needs immediate attention.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━
+📋 TASK DETAILS
+━━━━━━━━━━━━━━━━━━━━━━━━━━
+Task:        ${task.title}
+Description: ${task.description || 'No description'}
+Priority:    ${task.priority}
+Status:      ${task.status}
+Due Date:    ${task.due} (${daysOverdue} day(s) overdue)
+Sprint:      ${sprint?.name || '—'}
+Assigned to: ${task.assignee}
+━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Please update the task status or reach out to your team lead immediately.
+
+→ Open Board: ${window.location.href}
+
+SprintFlow — Agile Sprint Board
+    `.trim(),
+
+    due_today: `
+Hi ${task.assignee},
+
+Your task is due TODAY. Please complete it or update its status.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━
+📋 TASK DETAILS
+━━━━━━━━━━━━━━━━━━━━━━━━━━
+Task:        ${task.title}
+Description: ${task.description || 'No description'}
+Priority:    ${task.priority}
+Status:      ${task.status}
+Due Date:    ${task.due} (TODAY)
+Sprint:      ${sprint?.name || '—'}
+Assigned to: ${task.assignee}
+━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+→ Open Board: ${window.location.href}
+
+SprintFlow — Agile Sprint Board
+    `.trim(),
+
+    due_soon: `
+Hi ${task.assignee},
+
+This is a reminder that your task is due in ${daysTillDue} day(s).
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━
+📋 TASK DETAILS
+━━━━━━━━━━━━━━━━━━━━━━━━━━
+Task:        ${task.title}
+Description: ${task.description || 'No description'}
+Priority:    ${task.priority}
+Status:      ${task.status}
+Due Date:    ${task.due} (in ${daysTillDue} day(s))
+Sprint:      ${sprint?.name || '—'}
+Assigned to: ${task.assignee}
+━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Please make sure to complete this task before the deadline.
+
+→ Open Board: ${window.location.href}
+
+SprintFlow — Agile Sprint Board
+    `.trim(),
+
+    assigned: `
+Hi ${task.assignee},
+
+A new task has been assigned to you on SprintFlow.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━
+📋 TASK DETAILS
+━━━━━━━━━━━━━━━━━━━━━━━━━━
+Task:        ${task.title}
+Description: ${task.description || 'No description'}
+Priority:    ${task.priority}
+Status:      ${task.status}
+Due Date:    ${task.due || 'Not set'}
+Sprint:      ${sprint?.name || '—'}
+Assigned by: ${state.currentUser?.name || 'Admin'}
+━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Please log in to view and update your task.
+
+→ Open Board: ${window.location.href}
+
+SprintFlow — Agile Sprint Board
+    `.trim(),
+  };
+
+  try {
+    await emailjs.send(EJS.serviceId, EJS.templateId, {
+      to_email:   toEmail,
+      to_name:    task.assignee,
+      subject:    subjects[type],
+      message:    bodies[type],
+      from_name:  'SprintFlow',
+      reply_to:   state.currentUser?.email || 'noreply@sprintflow.app',
+    });
+    console.log(`✅ Email sent to ${toEmail} [${type}]`);
+    toast(`📧 Email sent to ${task.assignee}`, 'success');
+  } catch(e) {
+    console.error('EmailJS error:', e);
+  }
+}
+
+function checkDueNotifications() {
+  if (!state.currentUser) return;
+  const allTasks = state.tasks.filter(t =>
+    t.sprintId === state.currentSprintId &&
+    t.status !== 'Done' && t.due
+  );
+  allTasks.forEach(task => {
+    const days = daysLeft(task.due);
+    const isMyTask = task.assignee === state.currentUser.name;
+
+    if (days < 0) {
+      if (isMyTask) sendBrowserNotification('🔴 Overdue!', `"${task.title}" is overdue by ${Math.abs(days)} day(s)!`);
+      sendEmailNotification(task, 'overdue');
+    } else if (days === 0) {
+      if (isMyTask) sendBrowserNotification('⚠️ Due Today!', `"${task.title}" is due today!`);
+      sendEmailNotification(task, 'due_today');
+    } else if (days <= 5) {
+      if (isMyTask) sendBrowserNotification('🟠 Due Soon', `"${task.title}" is due in ${days} day(s)`);
+      sendEmailNotification(task, 'due_soon');
+    }
+  });
+}
 function escHtml(s) { return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
 function priorityDot(p) { return {Critical:'🔴',High:'🟠',Medium:'🔵',Low:'⚪'}[p]||'⚪'; }
+
+// ═══════════════════════════════════════════
+//  AUTO-MOVE RULES
+// ═══════════════════════════════════════════
+
+// ── RULE 1: Due date passed → move to Backlog ──
+async function autoMoveOverdueTasks() {
+  if (!state.currentSprintId) return;
+  const tasks = sprintTasks().filter(t =>
+    t.due &&
+    t.status !== 'Done' &&
+    t.status !== 'Backlog' &&
+    new Date(t.due) < new Date(new Date().toDateString()) // strictly before today
+  );
+  if (!tasks.length) return;
+  let moved = 0;
+  for (const task of tasks) {
+    task.status = 'Backlog';
+    if (firebaseReady) await fsUpdate('tasks', task.id, { status: 'Backlog', autoMovedReason: 'overdue' });
+    else saveLocal();
+    moved++;
+  }
+  if (moved > 0) {
+    renderBoard(); renderStats();
+    toast(`⏰ ${moved} overdue task(s) auto-moved to Backlog`, 'success');
+  }
+}
+
+// ── RULE 2: Carry over incomplete tasks to new sprint ──
+async function carryOverIncompleteTasks(fromSprintId, toSprintId) {
+  if (!fromSprintId || !toSprintId) return;
+  const incomplete = state.tasks.filter(t =>
+    t.sprintId === fromSprintId &&
+    t.status !== 'Done'
+  );
+  if (!incomplete.length) {
+    toast('No incomplete tasks to carry over', 'success');
+    return;
+  }
+  let carried = 0;
+  for (const task of incomplete) {
+    const oldStatus = task.status;
+    task.sprintId = toSprintId;
+    task.status = 'Backlog'; // reset to Backlog in new sprint
+    task.carriedFrom = fromSprintId;
+    if (firebaseReady) {
+      await fsUpdate('tasks', task.id, {
+        sprintId: toSprintId,
+        status: 'Backlog',
+        carriedFrom: fromSprintId,
+      });
+    }
+    carried++;
+  }
+  if (!firebaseReady) saveLocal();
+  renderBoard(); renderStats();
+  toast(`🔄 ${carried} incomplete task(s) carried over to new sprint`, 'success');
+}
+
+// ── RULE 3: Check if all tasks in sprint are Done → auto-complete sprint ──
+function checkSprintCompletion() {
+  const sprint = currentSprint();
+  if (!sprint || sprint.status === 'Completed') return;
+  const tasks = sprintTasks();
+  if (!tasks.length) return;
+  const allDone = tasks.every(t => t.status === 'Done');
+  if (allDone) {
+    toast('🎉 All tasks done! Sprint can be marked complete.', 'success');
+    // Show completion prompt
+    setTimeout(() => {
+      if (confirm(`🎉 All tasks in "${sprint.name}" are Done!\n\nMark this sprint as Completed?`)) {
+        markSprintCompleted(sprint.id);
+      }
+    }, 500);
+  }
+}
+
+async function markSprintCompleted(sprintId) {
+  const sprint = state.sprints.find(s => s.id === sprintId);
+  if (!sprint) return;
+  sprint.status = 'Completed';
+  if (firebaseReady) await fsUpdate('sprints', sprintId, { status: 'Completed' });
+  else saveLocal();
+  renderSprintSelect(); renderStats();
+  toast(`✅ Sprint "${sprint.name}" marked as Completed!`, 'success');
+}
+
+// ── Sprint end check: called when board loads & every hour ──
+function checkSprintEndRules() {
+  const sprint = currentSprint();
+  if (!sprint || sprint.status === 'Completed') return;
+  const today = new Date(new Date().toDateString());
+  const end = new Date(sprint.endDate);
+  if (end < today) {
+    // Sprint has ended — auto-move overdue tasks to backlog
+    autoMoveOverdueTasks();
+  } else {
+    // Sprint still active — only move tasks whose due date passed
+    autoMoveOverdueTasks();
+  }
+  // Also check if all tasks are done
+  checkSprintCompletion();
+}
+
+// ── New Sprint modal: offer carry-over option ──
+function openSprintModalWithCarryOver() {
+  if (state.currentUser?.role !== 'Admin') { toast('Admins only', 'error'); return; }
+  const incomplete = sprintTasks().filter(t => t.status !== 'Done');
+  const hasIncomplete = incomplete.length > 0;
+  const sprint = currentSprint();
+  document.getElementById('modal-root').innerHTML = `
+  <div class="modal-overlay" onclick="if(event.target===this)closeModal()">
+    <div class="modal">
+      <div class="modal-title">New Sprint</div>
+      <div class="modal-subtitle">Create and configure a new sprint</div>
+      <div class="field"><label>Sprint Name *</label><input id="sp-name" placeholder="e.g. Sprint 2" maxlength="40"/></div>
+      <div class="field-row">
+        <div class="field"><label>Start Date</label><input type="date" id="sp-start" value="${fmt(new Date())}"/></div>
+        <div class="field"><label>End Date</label><input type="date" id="sp-end" value="${fmt(addDays(new Date(),14))}"/></div>
+      </div>
+      ${hasIncomplete ? `
+      <div style="background:rgba(255,180,79,.08);border:1px solid rgba(255,180,79,.25);border-radius:8px;padding:14px;margin-bottom:4px">
+        <div style="display:flex;align-items:center;gap:10px;margin-bottom:8px">
+          <input type="checkbox" id="sp-carryover" checked style="width:16px;height:16px;accent-color:var(--accent);cursor:pointer"/>
+          <label for="sp-carryover" style="font-size:13px;font-weight:600;cursor:pointer;color:var(--accent4)">
+            🔄 Carry over ${incomplete.length} incomplete task(s) from ${sprint?.name||'current sprint'}
+          </label>
+        </div>
+        <div style="font-size:11px;color:var(--text2);line-height:1.5;padding-left:26px">
+          Incomplete tasks will be moved to Backlog in the new sprint automatically.
+        </div>
+      </div>` : `
+      <div style="background:rgba(68,204,136,.06);border:1px solid rgba(68,204,136,.2);border-radius:8px;padding:12px;font-size:12px;color:var(--accent3)">
+        ✅ All tasks in the current sprint are done!
+      </div>`}
+      <div class="modal-actions">
+        <button class="btn btn-ghost" onclick="closeModal()">Cancel</button>
+        <button class="btn btn-primary" onclick="createSprintWithCarryOver()">Create Sprint</button>
+      </div>
+    </div>
+  </div>`;
+}
+
+async function createSprintWithCarryOver() {
+  const name = document.getElementById('sp-name').value.trim();
+  if (!name) { toast('Sprint name required','error'); return; }
+  const doCarryOver = document.getElementById('sp-carryover')?.checked ?? false;
+  const prevSprintId = state.currentSprintId;
+  const data = {
+    name,
+    startDate: document.getElementById('sp-start').value,
+    endDate: document.getElementById('sp-end').value,
+    status: 'Active',
+  };
+  // Mark old sprint as completed
+  if (prevSprintId) await markSprintCompleted(prevSprintId);
+
+  let newSprintId;
+  if (firebaseReady) {
+    const ref = await fsAdd('sprints', data);
+    newSprintId = ref.id;
+    state.currentSprintId = newSprintId;
+    subscribeSprintTasks(newSprintId);
+  } else {
+    const sprint = { id: uid(), ...data };
+    state.sprints.push(sprint);
+    newSprintId = sprint.id;
+    state.currentSprintId = newSprintId;
+    saveLocal();
+  }
+
+  closeModal();
+
+  // Carry over incomplete tasks if checkbox was checked
+  if (doCarryOver && prevSprintId) {
+    await carryOverIncompleteTasks(prevSprintId, newSprintId);
+  }
+
+  renderAll();
+  toast(`Sprint "${name}" created ✓`, 'success');
+}
 
 // ═══════════════════════════════════════════
 //  UI VISIBILITY
@@ -651,6 +1030,15 @@ function showApp() {
     document.getElementById(id).classList.remove('hidden');
   });
   hideLogin();
+  // Ask for browser notification permission
+  requestNotificationPermission();
+  // Check due dates every 60 seconds
+  setTimeout(checkDueNotifications, 3000);
+  setInterval(checkDueNotifications, 60000);
+  // Run auto-move rules after board loads
+  setTimeout(checkSprintEndRules, 4000);
+  // Re-run auto-move rules every 10 minutes
+  setInterval(checkSprintEndRules, 600000);
 }
 function hideApp() {
   ['main-header','stats-bar','board-wrapper'].forEach(id=>{
@@ -718,10 +1106,25 @@ function createTaskCard(task) {
   card.ondragstart = e => onDragStart(e, task.id);
   card.ondragend = e => onDragEnd(e);
   const overdue = isOverdue(task.due);
+  const soon = !overdue && isDueSoon(task.due);
+  const dLeft = dueDaysLeft(task.due);
   const ac = avatarColor(task.assignee||'U');
   const canEdit = state.currentUser?.role==='Admin' || task.assignee===state.currentUser?.name;
+  if (overdue) card.classList.add('overdue-card');
+  else if (soon) card.classList.add('due-soon-card');
+  let dueLabel = '';
+  if (task.due) {
+    const dueClass = overdue ? 'overdue' : soon ? 'due-soon' : '';
+    const dueIcon = overdue ? '🔴' : soon ? '🟠' : '📅';
+    let dueText = task.due;
+    if (overdue) dueText += ` (${Math.abs(dLeft)}d late)`;
+    else if (soon && dLeft === 0) dueText += ' (today!)';
+    else if (soon) dueText += ` (${dLeft}d left)`;
+    dueLabel = `<div class="task-due ${dueClass}">${dueIcon} ${dueText}</div>`;
+  }
   card.innerHTML = `
     <div class="task-priority priority-${(task.priority||'medium').toLowerCase()}">${priorityDot(task.priority)} ${task.priority||'Medium'}</div>
+    ${task.carriedFrom ? `<div style="font-size:10px;color:var(--accent4);margin-bottom:6px;font-family:'JetBrains Mono',monospace">🔄 Carried over</div>` : ''}
     <div class="task-title">${escHtml(task.title)}</div>
     ${task.description?`<div class="task-desc">${escHtml(task.description)}</div>`:''}
     <div class="task-meta">
@@ -729,7 +1132,7 @@ function createTaskCard(task) {
         <div class="avatar" style="background:${ac}20;color:${ac};border-color:${ac}40">${initials(task.assignee||'?')}</div>
         <span>${escHtml(task.assignee||'Unassigned')}</span>
       </div>
-      ${task.due?`<div class="task-due ${overdue?'overdue':''}">📅 ${task.due}</div>`:''}
+      ${dueLabel}
     </div>
     <div class="task-actions">
       <button class="task-action-btn" onclick="openTaskDetail('${task.id}')" title="View">👁</button>
@@ -779,6 +1182,8 @@ function onDrop(e) {
   else saveLocal();
   renderBoard(); renderStats();
   toast(`→ ${newStatus}`,'success');
+  // Check if all tasks are now done
+  setTimeout(checkSprintCompletion, 300);
 }
 
 // ═══════════════════════════════════════════
@@ -834,6 +1239,10 @@ async function createTask() {
     state.tasks.push({ id:uid(), ...task, createdAt:new Date().toISOString() });
     saveLocal(); renderBoard(); renderStats();
   }
+  // Send assignment email notification
+  if (task.assignee && task.assignee !== 'Unassigned') {
+    sendEmailNotification({ ...task, id: 'new' }, 'assigned');
+  }
   closeModal(); toast('Task created ✓','success');
 }
 
@@ -876,6 +1285,8 @@ async function saveTask(id) {
   if (firebaseReady) await fsUpdate('tasks', id, updates);
   else saveLocal();
   closeModal(); renderBoard(); renderStats(); toast('Task updated ✓','success');
+  // Check if all tasks are now done
+  setTimeout(checkSprintCompletion, 300);
 }
 
 async function deleteTask(id) {
@@ -1081,8 +1492,117 @@ function openProfileSidebar() {
 }
 
 // ═══════════════════════════════════════════
-//  TOAST
+//  EMAIL SETTINGS MODAL
 // ═══════════════════════════════════════════
+function openEmailSettings() {
+  document.getElementById('modal-root').innerHTML = `
+  <div class="modal-overlay" onclick="if(event.target===this)closeModal()">
+    <div class="modal" style="max-width:520px">
+      <div class="modal-title">📧 Email Notifications</div>
+      <div class="modal-subtitle">Connect EmailJS to send real email alerts to assignees</div>
+
+      <div style="background:rgba(91,79,255,.08);border:1px solid rgba(91,79,255,.2);border-radius:8px;padding:14px;margin-bottom:20px;font-size:12px;line-height:1.7;color:var(--text2)">
+        <strong style="color:var(--text)">How to set up (free):</strong><br>
+        1. Go to <a href="https://emailjs.com" target="_blank" style="color:var(--accent)">emailjs.com</a> → Sign up free<br>
+        2. Add an <strong style="color:var(--text)">Email Service</strong> (Gmail) → copy <strong style="color:var(--text)">Service ID</strong><br>
+        3. Create an <strong style="color:var(--text)">Email Template</strong> with variables:<br>
+        &nbsp;&nbsp;<code style="color:var(--accent3)">{{to_name}}</code>, <code style="color:var(--accent3)">{{subject}}</code>, <code style="color:var(--accent3)">{{message}}</code>, <code style="color:var(--accent3)">{{to_email}}</code><br>
+        4. Copy your <strong style="color:var(--text)">Template ID</strong> and <strong style="color:var(--text)">Public Key</strong> (Account → API Keys)
+      </div>
+
+      <div class="field">
+        <label>EmailJS Public Key</label>
+        <input id="ejs-pubkey" placeholder="e.g. user_aBcDeFgHiJkLmNoPq" value="${EJS.publicKey}"/>
+      </div>
+      <div class="field">
+        <label>Service ID</label>
+        <input id="ejs-svcid" placeholder="e.g. service_xxxxxxx" value="${EJS.serviceId}"/>
+      </div>
+      <div class="field">
+        <label>Template ID</label>
+        <input id="ejs-tplid" placeholder="e.g. template_xxxxxxx" value="${EJS.templateId}"/>
+      </div>
+
+      <div style="border-top:1px solid var(--border);margin:20px 0;padding-top:20px">
+        <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:1px;color:var(--text3);margin-bottom:12px">
+          Team Member Emails (for notifications)
+        </div>
+        <div id="member-email-list">
+          ${state.members.map(m => `
+          <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
+            <div style="min-width:120px;font-size:13px;font-weight:600">${escHtml(m.name)}</div>
+            <input style="flex:1;background:var(--surface2);border:1px solid var(--border);color:var(--text);
+              font-family:'Syne',sans-serif;font-size:13px;padding:7px 12px;border-radius:7px;outline:none"
+              placeholder="email@example.com"
+              value="${escHtml(m.email||'')}"
+              onchange="updateMemberEmail('${m.id}', this.value)"
+            />
+          </div>`).join('')}
+        </div>
+      </div>
+
+      <div style="background:rgba(68,204,136,.06);border:1px solid rgba(68,204,136,.2);border-radius:8px;padding:12px;font-size:12px;color:var(--text2);margin-bottom:4px">
+        📬 Emails are sent when: task is <strong style="color:var(--text)">assigned</strong>, <strong style="color:var(--text)">due in 5 days</strong>, <strong style="color:var(--text)">due today</strong>, or <strong style="color:var(--text)">overdue</strong>.
+      </div>
+
+      <div class="modal-actions">
+        <button class="btn btn-ghost" onclick="closeModal()">Cancel</button>
+        <button class="btn btn-ghost btn-sm" onclick="testEmailNotification()" style="color:var(--accent4);border-color:rgba(255,180,79,.3)">🧪 Send Test</button>
+        <button class="btn btn-primary" onclick="saveEmailSettings()">Save Settings</button>
+      </div>
+    </div>
+  </div>`;
+}
+
+function saveEmailSettings() {
+  const pub = document.getElementById('ejs-pubkey').value.trim();
+  const svc = document.getElementById('ejs-svcid').value.trim();
+  const tpl = document.getElementById('ejs-tplid').value.trim();
+  if (!pub || !svc || !tpl) { toast('Fill in all 3 EmailJS fields','error'); return; }
+  localStorage.setItem('ejs_public_key', pub);
+  localStorage.setItem('ejs_service_id', svc);
+  localStorage.setItem('ejs_template_id', tpl);
+  initEmailJS();
+  // Save member emails to Firestore/local
+  saveMemberEmails();
+  closeModal();
+  toast('✅ Email settings saved! Notifications are active.','success');
+}
+
+function updateMemberEmail(memberId, email) {
+  const m = state.members.find(x => x.id === memberId);
+  if (m) m.email = email.trim();
+}
+
+function saveMemberEmails() {
+  if (firebaseReady) {
+    state.members.forEach(m => {
+      if (m.email) db.collection('users').doc(m.id).set({ email: m.email }, { merge: true });
+    });
+  } else {
+    saveLocal();
+  }
+}
+
+async function testEmailNotification() {
+  if (!EJS.enabled) { toast('Save EmailJS settings first','error'); return; }
+  const u = state.currentUser;
+  if (!u?.email) { toast('No email found for your account','error'); return; }
+  try {
+    initEmailJS();
+    await emailjs.send(EJS.serviceId, EJS.templateId, {
+      to_email:  u.email,
+      to_name:   u.name,
+      subject:   '🧪 SprintFlow Test Email',
+      message:   `Hi ${u.name},\n\nThis is a test email from SprintFlow.\n\nYour email notifications are working correctly!\n\n━━━━━━━━━━━━━━━━━━━━\nBoard: ${window.location.href}\n\nSprintFlow — Agile Sprint Board`,
+      from_name: 'SprintFlow',
+      reply_to:  u.email,
+    });
+    toast(`📧 Test email sent to ${u.email}`, 'success');
+  } catch(e) {
+    toast('Failed: ' + (e.text || e.message || 'Check your EmailJS config'), 'error');
+  }
+}
 function toast(msg,type='success') {
   const el=document.createElement('div');
   el.className=`toast ${type}`;
@@ -1104,9 +1624,9 @@ document.addEventListener('keydown',e=>{
 //  BOOT
 // ═══════════════════════════════════════════
 window.addEventListener('DOMContentLoaded', () => {
+  initEmailJS(); // load saved EmailJS config if any
   const ok = initFirebase();
   if (!ok) {
-    // Non-firebase fallback — show login immediately
     hideLoading();
     showLogin();
   }
